@@ -100,9 +100,13 @@ export function usePolling(
     }
 
     // Restart on a dynamic `poll` change so a new interval applies immediately.
+    // Watch the resolved primitives, not the `poll` value: a deep watcher fires on
+    // every getter re-run even when nothing changed, so a getter reading an object
+    // replaced on each answer would restart (and re-request) on every response.
+    // getConfig() unwraps nested refs via toValue(), so they stay tracked.
     if (poll) {
         watch(
-            () => toValue(poll),
+            [() => getConfig().interval, () => getConfig().whenHidden],
             () => {
                 const { interval } = getConfig();
                 stop();
@@ -110,7 +114,6 @@ export function usePolling(
                 // request's own scheduleNext() picks the new interval up.
                 if (interval > 0 && !handlers.loading.value) handlers.runCoalesced();
             },
-            { deep: true },
         );
     }
 
