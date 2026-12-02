@@ -3,6 +3,7 @@ import type { AxiosResponse } from "axios";
 import { useApi } from "./useApi";
 import { useApiConfig } from "./plugin";
 import { useRefetchTriggers } from "./composables/useRefetchTriggers";
+import { usePolling } from "./composables/usePolling";
 import { normalizeCacheOptions, resolveCacheKey, readCacheEntry } from "./features/cacheManager";
 import { resolveClient } from "./features/clientRegistry";
 import type {
@@ -156,19 +157,9 @@ export function useApiBatch<T = unknown, TRaw = unknown>(
     let activeRun: BatchRun<T> | null = null;
     let runId = 0;
     const isOwner = (run: BatchRun<T>): boolean => activeRun === run;
-    let pollTimer: ReturnType<typeof setTimeout> | null = null;
     // Reassigned once useRefetchTriggers is wired below (it needs `execute`,
     // which in turn reports back here to reset the focus throttle clock).
     let notifyFetched: () => void = () => {};
-
-    const getPollConfig = (): { interval: number; whenHidden: boolean } => {
-        const val = toValue(poll);
-        if (typeof val === 'number') return { interval: val, whenHidden: false };
-        return {
-            interval: toValue((val as { interval: MaybeRefOrGetter<number> }).interval),
-            whenHidden: toValue((val as { whenHidden?: MaybeRefOrGetter<boolean> }).whenHidden) ?? false,
-        };
-    };
 
     const pendingItem = (config: BatchRequestConfig, index: number): BatchResultItem<T> => ({
         url: config.url,
@@ -543,17 +534,7 @@ export function useApiBatch<T = unknown, TRaw = unknown>(
                 onFinish?.([...run.results]);
                 if (!run.aborted) {
                     notifyFetched();
-                    const { interval, whenHidden } = getPollConfig();
-                    if (interval > 0) {
-                        const hidden = typeof document !== 'undefined' && document.hidden;
-                        if (whenHidden || !hidden) {
-                            pollTimer = setTimeout(() => {
-                                pollTimer = null;
-                                // The error is already exposed via `error`/`errors`.
-                                void execute().catch(() => {});
-                            }, interval);
-                        }
-                    }
+                    polling.scheduleNext();
                 }
             }
         }
@@ -577,7 +558,7 @@ export function useApiBatch<T = unknown, TRaw = unknown>(
      * out of its reach.
      */
     const discardActiveRun = (message: string) => {
-        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        polling.stop();
 
         const run = activeRun;
         activeRun = null;
@@ -587,7 +568,7 @@ export function useApiBatch<T = unknown, TRaw = unknown>(
     };
 
     const abort = (message = 'Batch aborted') => {
-        if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+        polling.stop();
         revalidating.value = false;
         // The run stays the current one: it is cancelled, not replaced, so it
         // still gets to clear `loading` and report through `onFinish` when its
@@ -623,6 +604,17 @@ export function useApiBatch<T = unknown, TRaw = unknown>(
         onTrigger: () => { void execute().catch(() => {}); },
     });
     notifyFetched = reportFetched;
+
+    // Polling timer, visibility catch-up and `poll` changes — see usePolling.
+    // `execute` rejects in non-settled mode; the error is already exposed via
+    // `error`/`errors`, so every internal run swallows it. A batch has no
+    // coalescing scheduler, so a `poll` change runs the same direct execute.
+    const runPolled = (): void => { void execute().catch(() => {}); };
+    const polling = usePolling(poll, {
+        loading: computed(() => loading.value || revalidating.value),
+        run: runPolled,
+        runCoalesced: runPolled,
+    });
 
     // Cleanup on scope dispose
     if (getCurrentScope()) {
